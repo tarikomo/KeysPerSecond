@@ -1,6 +1,18 @@
-# <img src="KeysPerSecond/resources/kps.png" width="40"/> KeysPerSecond [![](https://img.shields.io/github/release/RoanH/KeysPerSecond.svg)](https://github.com/RoanH/KeysPerSecond/releases) [![](https://img.shields.io/github/downloads/RoanH/KeysPerSecond/total.svg)](#downloads)
+# <img src="KeysPerSecond/resources/kps.png" width="40"/> KeysPerSecond (Rust Port)
 
-KeysPerSecond is a program that counts how many times certain keys and mouse buttons are pressed. It can also show various statistics such as the average, maximum and current number of pressed per second. The program can also show a graph of the key presses over time. Almost all aspects of the program are also fully customisable.   
+> **Note:** This repository is a fork of [RoanH/KeysPerSecond](https://github.com/RoanH/KeysPerSecond) rewritten in **Rust + Win32 API** (located in [`rust/`](rust/)) to eliminate JVM overhead while preserving 100% of the original v8.9 behavior, `.kps` / `.kpsstats` file compatibility, and UI/panel specifications.
+
+KeysPerSecond is a program that counts how many times certain keys and mouse buttons are pressed. It can also show various statistics such as the average, maximum and current number of pressed per second. The program can also show a graph of the key presses over time. Almost all aspects of the program are also fully customisable.
+
+## Rust Port Highlights
+- **Lightweight native Windows binary**: Single `.exe` (~1.1 MB), no JVM or external DLLs required.
+- **Full specification compatibility**: Supports `.kps` configs (including legacy v8.0–v8.8 formats), `.kpsstats` files, all 9 rendering modes, line & cursor graphs, modifier tracking, command keys, system tray, and all configuration dialogs.
+- **Build from source**:
+  ```powershell
+  cd rust
+  cargo build --release
+  # Output: rust/target/release/KeysPerSecond.exe
+  ```
 
 [Jump directly to downloads](#downloads)
 
@@ -43,13 +55,17 @@ And if you find any bugs feel free to report them. If you have any features you'
 - Windowed mode can help on operating systems that do not properly support borderless windows (e.g., chromebooks). Note that transparent windows are not supported in windowed mode.
 
 ## Downloads
+### Rust Version (Windows Native, Recommended)
+- Build locally with `cargo build --release` in [`rust/`](rust/) (see [rust/README.md](rust/README.md)) or check [fork releases](https://github.com/tarikomo/KeysPerSecond/releases).
+
+### Original Java Version
 _Requires Java 8 or higher_    
 _Tested operating systems: Mac 10.11.6 & M1, Ubuntu Linux 16.04 LTS, Windows 7 & 8 & 10 & 11_    
 - [Windows executable](https://github.com/RoanH/KeysPerSecond/releases/download/v8.9/KeysPerSecond-v8.9.exe)    
 - [Runnable Java Archive](https://github.com/RoanH/KeysPerSecond/releases/download/v8.9/KeysPerSecond-v8.9.jar)
 
-All releases: [releases](https://github.com/RoanH/KeysPerSecond/releases)    
-GitHub repository: [here](https://github.com/RoanH/KeysPerSecond)    
+All original releases: [releases](https://github.com/RoanH/KeysPerSecond/releases)    
+Original GitHub repository: [here](https://github.com/RoanH/KeysPerSecond)    
 Original osu! forum post: [post](https://osu.ppy.sh/community/forums/topics/552405)    
 
 ## Examples
