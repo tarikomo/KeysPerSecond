@@ -25,10 +25,10 @@ use tiny_skia::Pixmap;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, DeleteDC, EndPaint, GetDC, MonitorFromWindow, ReleaseDC,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, AC_SRC_ALPHA, AC_SRC_OVER,
-    BLENDFUNCTION, GetMonitorInfoW,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, GetDC,
+    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, StretchDIBits, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
@@ -129,7 +129,14 @@ struct AppState {
 
     auto_save_slot: Arc<Mutex<Option<AutoSaveHandle>>>,
     timer_cancel: Option<Arc<AtomicBool>>,
+    tick_pending: Arc<AtomicBool>,
+    last_present: Instant,
     pixmap: Pixmap,
+    bgra_buf: Vec<u8>,
+    layered_dc: HDC,
+    layered_bmp: HBITMAP,
+    layered_bits: *mut std::ffi::c_void,
+    layered_size: (i32, i32),
     menu_items: Vec<Box<OwnerMenuItem>>,
     dragging: bool,
     drag_from: (i32, i32),
@@ -283,9 +290,11 @@ impl AppState {
         if let Some(old) = self.timer_cancel.take() {
             old.store(true, Ordering::SeqCst);
         }
+        self.tick_pending.store(false, Ordering::SeqCst);
         if !self.hwnd.0.is_null() {
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_clone = Arc::clone(&cancel);
+            let pending_clone = Arc::clone(&self.tick_pending);
             self.timer_cancel = Some(cancel);
             let hwnd_raw = self.hwnd.0 as isize;
             let rate_ms = self.config.update_rate.ms().max(1) as u64;
@@ -294,24 +303,26 @@ impl AppState {
                 unsafe { windows::Win32::Media::timeBeginPeriod(1); }
                 let interval = Duration::from_millis(rate_ms);
                 let mut next_tick = Instant::now() + interval;
-                while !cancel_clone.load(Ordering::SeqCst) {
+                while !cancel_clone.load(Ordering::Relaxed) {
                     let now = Instant::now();
                     if now >= next_tick {
-                        let hwnd = HWND(hwnd_raw as *mut _);
-                        unsafe {
-                            let _ = PostMessageW(hwnd, WM_APP_TIMER_TICK, WPARAM(0), LPARAM(0));
+                        if !pending_clone.swap(true, Ordering::AcqRel) {
+                            let hwnd = HWND(hwnd_raw as *mut _);
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_APP_TIMER_TICK, WPARAM(0), LPARAM(0));
+                            }
                         }
                         next_tick += interval;
-                        // Avoid spiral of death if system slept/paused
-                        if now.duration_since(next_tick) > interval * 10 {
+                        // If we fell far behind, catch up without spinning
+                        if now.saturating_duration_since(next_tick) > interval * 10 {
                             next_tick = now + interval;
                         }
                     } else {
-                        let rem = next_tick.duration_since(now);
+                        let rem = next_tick.saturating_duration_since(now);
                         if rem > Duration::from_millis(2) {
                             std::thread::sleep(rem - Duration::from_millis(1));
                         } else {
-                            std::thread::yield_now();
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                     }
                 }
@@ -479,10 +490,12 @@ impl AppState {
         let w = self.pixmap.width() as i32;
         let h = self.pixmap.height() as i32;
 
-        // Convert tiny-skia RGBA premul -> BGRA premul for Win32
+        // Convert tiny-skia RGBA premul -> BGRA premul for Win32 (reusing buffer)
         let src = self.pixmap.data();
-        let mut bgra = vec![0u8; src.len()];
-        for (dst_px, src_px) in bgra.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        if self.bgra_buf.len() != src.len() {
+            self.bgra_buf.resize(src.len(), 0);
+        }
+        for (dst_px, src_px) in self.bgra_buf.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             dst_px[0] = src_px[2]; // B
             dst_px[1] = src_px[1]; // G
             dst_px[2] = src_px[0]; // R
@@ -491,33 +504,50 @@ impl AppState {
 
         unsafe {
             if !self.config.windowed {
-                let hdc_screen = GetDC(None);
-                let hdc_mem = CreateCompatibleDC(hdc_screen);
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h, // top-down
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
+                if self.layered_size != (w, h) || self.layered_bmp.0.is_null() {
+                    if !self.layered_bmp.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(self.layered_bmp.0));
+                        self.layered_bmp = HBITMAP::default();
+                    }
+                    if !self.layered_dc.0.is_null() {
+                        let _ = DeleteDC(self.layered_dc);
+                        self.layered_dc = HDC::default();
+                    }
+                    let hdc_screen = GetDC(None);
+                    let hdc_mem = CreateCompatibleDC(hdc_screen);
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w,
+                            biHeight: -h,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-                let hbmp = windows::Win32::Graphics::Gdi::CreateDIBSection(
-                    hdc_mem,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut bits,
-                    None,
-                    0,
-                )
-                .unwrap_or_default();
-                if !hbmp.0.is_null() && !bits.is_null() {
-                    std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
-                    let old = windows::Win32::Graphics::Gdi::SelectObject(hdc_mem, windows::Win32::Graphics::Gdi::HGDIOBJ(hbmp.0));
+                    };
+                    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let hbmp = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                        .unwrap_or_default();
+                    let _ = ReleaseDC(None, hdc_screen);
+                    if !hbmp.0.is_null() && !bits.is_null() {
+                        SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
+                        self.layered_dc = hdc_mem;
+                        self.layered_bmp = hbmp;
+                        self.layered_bits = bits;
+                        self.layered_size = (w, h);
+                    } else {
+                        let _ = DeleteDC(hdc_mem);
+                    }
+                }
+                if !self.layered_bits.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        self.bgra_buf.as_ptr(),
+                        self.layered_bits as *mut u8,
+                        self.bgra_buf.len(),
+                    );
+                    let hdc_screen = GetDC(None);
                     let pt_src = POINT { x: 0, y: 0 };
                     let sz = SIZE { cx: w, cy: h };
                     let pt_dst = POINT { x: self.win_pos.0, y: self.win_pos.1 };
@@ -532,17 +562,14 @@ impl AppState {
                         hdc_screen,
                         Some(&pt_dst),
                         Some(&sz),
-                        hdc_mem,
+                        self.layered_dc,
                         Some(&pt_src),
                         windows::Win32::Foundation::COLORREF(0),
                         Some(&bf),
                         ULW_ALPHA,
                     );
-                    windows::Win32::Graphics::Gdi::SelectObject(hdc_mem, old);
-                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(hbmp.0));
+                    let _ = ReleaseDC(None, hdc_screen);
                 }
-                let _ = DeleteDC(hdc_mem);
-                let _ = ReleaseDC(None, hdc_screen);
             } else {
                 let hdc = GetDC(self.hwnd);
                 let bmi = BITMAPINFO {
@@ -567,7 +594,7 @@ impl AppState {
                     0,
                     w,
                     h,
-                    Some(bgra.as_ptr() as *const _),
+                    Some(self.bgra_buf.as_ptr() as *const _),
                     &bmi,
                     DIB_RGB_COLORS,
                     SRCCOPY,
@@ -575,6 +602,7 @@ impl AppState {
                 let _ = ReleaseDC(self.hwnd, hdc);
             }
         }
+        self.last_present = Instant::now();
     }
 
     fn on_timer_tick(&mut self) {
@@ -610,7 +638,10 @@ impl AppState {
                 }
             }
 
-            self.render_and_present();
+            // Throttle rendering to ~60fps when update rate is very high (<16ms)
+            if rate_ms >= 16 || self.last_present.elapsed() >= Duration::from_millis(16) {
+                self.render_and_present();
+            }
 
             self.timepoints.push_front(current_tmp);
             let limit = (1000 / rate_ms.max(1)) as usize;
@@ -892,7 +923,14 @@ fn main() {
         last_resolutions: Vec::new(),
         auto_save_slot: Arc::new(Mutex::new(None)),
         timer_cancel: None,
+        tick_pending: Arc::new(AtomicBool::new(false)),
+        last_present: Instant::now(),
         pixmap: Pixmap::new(100, 100).unwrap(),
+        bgra_buf: Vec::new(),
+        layered_dc: HDC::default(),
+        layered_bmp: HBITMAP::default(),
+        layered_bits: std::ptr::null_mut(),
+        layered_size: (0, 0),
         menu_items: Vec::new(),
         dragging: false,
         drag_from: (0, 0),
@@ -1004,6 +1042,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_TIMER_TICK => {
             APP.with(|cell| {
                 if let Some(ref mut st) = *cell.borrow_mut() {
+                    st.tick_pending.store(false, Ordering::Release);
                     st.on_timer_tick();
                 }
             });

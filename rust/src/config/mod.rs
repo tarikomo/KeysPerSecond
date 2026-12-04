@@ -812,11 +812,31 @@ pub fn get_default_config_path() -> Option<PathBuf> {
     if let Some(p) = read_reg_sz(HKEY_CURRENT_USER, "Software\\JavaSoft\\Prefs\\dev\\roanh\\kps", "default/Config")
         .or_else(|| read_reg_sz(HKEY_CURRENT_USER, "Software\\JavaSoft\\Prefs\\dev\\roanh\\kps", "defaultConfig"))
     {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
+        let decoded = decode_java_prefs(&p);
+        if !decoded.is_empty() {
+            return Some(PathBuf::from(decoded));
         }
     }
     None
+}
+
+fn decode_java_prefs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '/' {
+            if let Some(next) = chars.next() {
+                if next == '/' {
+                    out.push('/');
+                } else {
+                    out.push(next.to_ascii_uppercase());
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub fn set_default_config_path(path: Option<&Path>) -> Result<(), String> {
