@@ -1,0 +1,42 @@
+[package]
+name = "keys_per_second"
+version = "8.9.0"
+edition = "2021"
+description = "KeysPerSecond: An open source input statistics displayer (Rust port)"
+
+[[bin]]
+name = "KeysPerSecond"
+path = "src/main.rs"
+
+[dependencies]
+tiny-skia = "0.11"
+fontdue = "0.9"
+png = "0.17"
+chrono = "0.4"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_Storage_FileSystem",
+]
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
