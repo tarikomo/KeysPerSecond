@@ -17,9 +17,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 use windows::core::PCWSTR;
@@ -37,15 +37,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    GetSystemMetrics, GetWindowRect, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
     IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, ULW_ALPHA, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MEASUREITEM, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE,
+    WM_MEASUREITEM, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
 use color_manager::ColorResources;
@@ -60,7 +59,7 @@ use config::{
 };
 use hook::{
     set_target_hwnd, start_hooks, WM_APP_BTN_PRESS, WM_APP_BTN_RELEASE, WM_APP_KEY_PRESS,
-    WM_APP_KEY_RELEASE, WM_APP_MOUSE_MOVE,
+    WM_APP_KEY_RELEASE, WM_APP_MOUSE_MOVE, WM_APP_TIMER_TICK,
 };
 use key::Key;
 use layout::{LayoutCalculator, PanelBounds};
@@ -129,6 +128,7 @@ struct AppState {
     last_resolutions: Vec<i32>,
 
     auto_save_slot: Arc<Mutex<Option<AutoSaveHandle>>>,
+    timer_cancel: Option<Arc<AtomicBool>>,
     pixmap: Pixmap,
     menu_items: Vec<Box<OwnerMenuItem>>,
     dragging: bool,
@@ -138,8 +138,6 @@ struct AppState {
     in_tray: bool,
     windowed_current: bool,
 }
-
-const TIMER_ID: usize = 1;
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -281,12 +279,44 @@ impl AppState {
         self.restart_timer();
     }
 
-    fn restart_timer(&self) {
+    fn restart_timer(&mut self) {
+        if let Some(old) = self.timer_cancel.take() {
+            old.store(true, Ordering::SeqCst);
+        }
         if !self.hwnd.0.is_null() {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_ID);
-                SetTimer(self.hwnd, TIMER_ID, self.config.update_rate.ms().max(1) as u32, None);
-            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_clone = Arc::clone(&cancel);
+            self.timer_cancel = Some(cancel);
+            let hwnd_raw = self.hwnd.0 as isize;
+            let rate_ms = self.config.update_rate.ms().max(1) as u64;
+
+            std::thread::spawn(move || {
+                unsafe { windows::Win32::Media::timeBeginPeriod(1); }
+                let interval = Duration::from_millis(rate_ms);
+                let mut next_tick = Instant::now() + interval;
+                while !cancel_clone.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if now >= next_tick {
+                        let hwnd = HWND(hwnd_raw as *mut _);
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_APP_TIMER_TICK, WPARAM(0), LPARAM(0));
+                        }
+                        next_tick += interval;
+                        // Avoid spiral of death if system slept/paused
+                        if now.duration_since(next_tick) > interval * 10 {
+                            next_tick = now + interval;
+                        }
+                    } else {
+                        let rem = next_tick.duration_since(now);
+                        if rem > Duration::from_millis(2) {
+                            std::thread::sleep(rem - Duration::from_millis(1));
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                unsafe { windows::Win32::Media::timeEndPeriod(1); }
+            });
         }
     }
 
@@ -861,6 +891,7 @@ fn main() {
         graph_runtimes: Vec::new(),
         last_resolutions: Vec::new(),
         auto_save_slot: Arc::new(Mutex::new(None)),
+        timer_cancel: None,
         pixmap: Pixmap::new(100, 100).unwrap(),
         menu_items: Vec::new(),
         dragging: false,
@@ -970,14 +1001,12 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = &*(lparam.0 as *const CREATESTRUCTW);
             LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == TIMER_ID {
-                APP.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        st.on_timer_tick();
-                    }
-                });
-            }
+        WM_APP_TIMER_TICK => {
+            APP.with(|cell| {
+                if let Some(ref mut st) = *cell.borrow_mut() {
+                    st.on_timer_tick();
+                }
+            });
             LRESULT(0)
         }
         WM_APP_KEY_PRESS => {
