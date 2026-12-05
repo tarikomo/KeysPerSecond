@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,7 @@ struct AppState {
     auto_save_slot: Arc<Mutex<Option<AutoSaveHandle>>>,
     timer_cancel: Option<Arc<AtomicBool>>,
     tick_pending: Arc<AtomicBool>,
+    pending_ticks: Arc<AtomicU32>,
     last_present: Instant,
     pixmap: Pixmap,
     bgra_buf: Vec<u8>,
@@ -296,10 +297,12 @@ impl AppState {
             old.store(true, Ordering::SeqCst);
         }
         self.tick_pending.store(false, Ordering::SeqCst);
+        self.pending_ticks.store(0, Ordering::SeqCst);
         if !self.hwnd.0.is_null() {
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_clone = Arc::clone(&cancel);
             let pending_clone = Arc::clone(&self.tick_pending);
+            let ticks_clone = Arc::clone(&self.pending_ticks);
             self.timer_cancel = Some(cancel);
             let hwnd_raw = self.hwnd.0 as isize;
             let rate_ms = self.config.update_rate.ms().max(1) as u64;
@@ -311,16 +314,20 @@ impl AppState {
                 while !cancel_clone.load(Ordering::Relaxed) {
                     let now = Instant::now();
                     if now >= next_tick {
+                        let mut count = 0u32;
+                        while now >= next_tick && count < 1000 {
+                            count += 1;
+                            next_tick += interval;
+                        }
+                        if now >= next_tick {
+                            next_tick = now + interval;
+                        }
+                        ticks_clone.fetch_add(count, Ordering::AcqRel);
                         if !pending_clone.swap(true, Ordering::AcqRel) {
                             let hwnd = HWND(hwnd_raw as *mut _);
                             unsafe {
                                 let _ = PostMessageW(hwnd, WM_APP_TIMER_TICK, WPARAM(0), LPARAM(0));
                             }
-                        }
-                        next_tick += interval;
-                        // If we fell far behind, catch up without spinning
-                        if now.saturating_duration_since(next_tick) > interval * 10 {
-                            next_tick = now + interval;
                         }
                     } else {
                         let rem = next_tick.saturating_duration_since(now);
@@ -605,48 +612,55 @@ impl AppState {
         self.last_present = Instant::now();
     }
 
-    fn on_timer_tick(&mut self) {
+    fn on_timer_ticks(&mut self, ticks: u32) {
         if !self.suspended {
-            let current_tmp = self.tmp.swap(0, Ordering::SeqCst);
-            let mut total_tmp = current_tmp;
-            for &v in &self.timepoints {
-                total_tmp += v;
-            }
-            if total_tmp > self.max {
-                self.max = total_tmp;
-            }
-            self.prev = total_tmp;
-            if total_tmp != 0 {
-                self.avg = (self.avg * (self.n as f64) + (total_tmp as f64)) / ((self.n as f64) + 1.0);
-                self.n += 1;
-                self.hits += current_tmp;
-            }
-
             let now_ms = self.now_ms();
             let rate_ms = self.config.update_rate.ms();
-            for (i, gcfg) in self.config.graphs.iter().enumerate() {
-                if let Some(rt) = self.graph_runtimes.get_mut(i) {
-                    match (gcfg, rt) {
-                        (GraphPanelSettings::Line(lcfg), GraphRuntime::Line(lrt)) => {
-                            lrt.add_point(self.prev, lcfg, rate_ms);
+            let limit = (1000 / rate_ms.max(1)) as usize;
+
+            for step in 0..ticks {
+                let current_tmp = if step == 0 {
+                    self.tmp.swap(0, Ordering::SeqCst)
+                } else {
+                    0
+                };
+                let mut total_tmp = current_tmp;
+                for &v in &self.timepoints {
+                    total_tmp += v;
+                }
+                if total_tmp > self.max {
+                    self.max = total_tmp;
+                }
+                self.prev = total_tmp;
+                if total_tmp != 0 {
+                    self.avg = (self.avg * (self.n as f64) + (total_tmp as f64)) / ((self.n as f64) + 1.0);
+                    self.n += 1;
+                    self.hits += current_tmp;
+                }
+
+                for (i, gcfg) in self.config.graphs.iter().enumerate() {
+                    if let Some(rt) = self.graph_runtimes.get_mut(i) {
+                        match (gcfg, rt) {
+                            (GraphPanelSettings::Line(lcfg), GraphRuntime::Line(lrt)) => {
+                                lrt.add_point(self.prev, lcfg, rate_ms);
+                            }
+                            (GraphPanelSettings::Cursor(ccfg), GraphRuntime::Cursor(crt)) => {
+                                crt.update(self.mouse_loc.0, self.mouse_loc.1, now_ms, ccfg);
+                            }
+                            _ => {}
                         }
-                        (GraphPanelSettings::Cursor(ccfg), GraphRuntime::Cursor(crt)) => {
-                            crt.update(self.mouse_loc.0, self.mouse_loc.1, now_ms, ccfg);
-                        }
-                        _ => {}
                     }
+                }
+
+                self.timepoints.push_front(current_tmp);
+                if self.timepoints.len() >= limit {
+                    self.timepoints.pop_back();
                 }
             }
 
             // Throttle rendering to ~60fps when update rate is very high (<16ms)
             if rate_ms >= 16 || self.last_present.elapsed() >= Duration::from_millis(16) {
                 self.render_and_present();
-            }
-
-            self.timepoints.push_front(current_tmp);
-            let limit = (1000 / rate_ms.max(1)) as usize;
-            if self.timepoints.len() >= limit {
-                self.timepoints.pop_back();
             }
         }
     }
@@ -924,6 +938,7 @@ fn main() {
         auto_save_slot: Arc::new(Mutex::new(None)),
         timer_cancel: None,
         tick_pending: Arc::new(AtomicBool::new(false)),
+        pending_ticks: Arc::new(AtomicU32::new(0)),
         last_present: Instant::now(),
         pixmap: Pixmap::new(100, 100).unwrap(),
         bgra_buf: Vec::new(),
@@ -1042,7 +1057,8 @@ unsafe extern "system" fn main_wnd_proc(
             APP.with(|cell| {
                 if let Some(ref mut st) = *cell.borrow_mut() {
                     st.tick_pending.store(false, Ordering::Release);
-                    st.on_timer_tick();
+                    let ticks = st.pending_ticks.swap(0, Ordering::AcqRel).max(1);
+                    st.on_timer_ticks(ticks);
                 }
             });
             LRESULT(0)
