@@ -92,6 +92,11 @@ fn get_extended_button_code(button: i32) -> i32 {
     -button
 }
 
+#[inline]
+fn needs_layered(cfg: &Configuration) -> bool {
+    !cfg.windowed && cfg.theme.get_background().alpha_byte() < 255
+}
+
 #[derive(Clone, Copy)]
 enum PanelHitTarget {
     Special(usize),
@@ -422,15 +427,10 @@ impl AppState {
                 } else {
                     WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0)
                 };
-                let ex_style = if self.config.windowed {
-                    WINDOW_EX_STYLE(if self.config.overlay { WS_EX_TOPMOST.0 } else { 0 })
-                } else {
-                    WINDOW_EX_STYLE(
-                        WS_EX_LAYERED.0
-                            | WS_EX_TOOLWINDOW.0
-                            | if self.config.overlay { WS_EX_TOPMOST.0 } else { 0 },
-                    )
-                };
+                let ex_style = WINDOW_EX_STYLE(
+                    (if needs_layered(&self.config) { WS_EX_LAYERED.0 } else { 0 })
+                        | (if self.config.overlay { WS_EX_TOPMOST.0 } else { 0 }),
+                );
 
                 if self.windowed_current != self.config.windowed {
                     self.windowed_current = self.config.windowed;
@@ -503,7 +503,7 @@ impl AppState {
         }
 
         unsafe {
-            if !self.config.windowed {
+            if needs_layered(&self.config) {
                 if self.layered_size != (w, h) || self.layered_bmp.0.is_null() {
                     if !self.layered_bmp.0.is_null() {
                         let _ = DeleteObject(HGDIOBJ(self.layered_bmp.0));
@@ -986,11 +986,10 @@ fn main() {
             } else {
                 WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0)
             };
-            let es = if cfg.windowed {
-                WINDOW_EX_STYLE(if cfg.overlay { WS_EX_TOPMOST.0 } else { 0 })
-            } else {
-                WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | if cfg.overlay { WS_EX_TOPMOST.0 } else { 0 })
-            };
+            let es = WINDOW_EX_STYLE(
+                (if needs_layered(cfg) { WS_EX_LAYERED.0 } else { 0 })
+                    | (if cfg.overlay { WS_EX_TOPMOST.0 } else { 0 }),
+            );
             (s, es)
         });
 
