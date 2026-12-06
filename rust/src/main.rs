@@ -54,12 +54,12 @@ use command_keys::{
     on_key_release_modifier, ALT, CTRL, LSHIFT, RSHIFT,
 };
 use config::{
-    parse_config_file, quick_load_configuration, Configuration, GraphPanelSettings, UpdateRate,
-    APP_VERSION,
+    parse_config_file, quick_load_configuration, refresh_screens, Configuration,
+    GraphPanelSettings, SpecialPanelSettings, UpdateRate, APP_VERSION,
 };
 use hook::{
-    set_target_hwnd, start_hooks, WM_APP_BTN_PRESS, WM_APP_BTN_RELEASE, WM_APP_KEY_PRESS,
-    WM_APP_KEY_RELEASE, WM_APP_MOUSE_MOVE, WM_APP_TIMER_TICK,
+    set_target_hwnd, start_hooks, MOUSE_X, MOUSE_Y, WM_APP_BTN_PRESS, WM_APP_BTN_RELEASE,
+    WM_APP_KEY_PRESS, WM_APP_KEY_RELEASE, WM_APP_MOUSE_MOVE, WM_APP_TIMER_TICK,
 };
 use key::Key;
 use layout::{LayoutCalculator, PanelBounds};
@@ -68,8 +68,8 @@ use menu::{
     remove_tray_icon, show_context_menu, MenuCmd, OwnerMenuItem, WM_APP_TRAY,
 };
 use renderer::{
-    render_all, CursorGraphRuntime, FontPack, GraphRuntime, LineGraphRuntime, RenderCache,
-    RenderContext,
+    render_all, BorderCache, CursorGraphRuntime, FontPack, GraphRuntime, LineGraphRuntime,
+    RenderCache, RenderContext,
 };
 use statistics::{
     load_stats_from_file, save_stats_to_file, start_auto_save_task, with_auto_save_slot,
@@ -131,6 +131,9 @@ struct AppState {
     key_caches: Vec<RenderCache>,
     graph_runtimes: Vec<GraphRuntime>,
     last_resolutions: Vec<i32>,
+    border_cache: BorderCache,
+    last_sig: (i32, i32, i32, u64),
+    has_dynamic_panels: bool,
 
     auto_save_slot: Arc<Mutex<Option<AutoSaveHandle>>>,
     timer_cancel: Option<Arc<AtomicBool>>,
@@ -375,6 +378,10 @@ impl AppState {
 
     fn reconfigure(&mut self) {
         self.colors = ColorResources::prepare(&self.config.theme);
+        self.border_cache.clear();
+        refresh_screens();
+        self.has_dynamic_panels = !self.config.graphs.is_empty()
+            || self.config.panels.iter().any(|p| matches!(p, SpecialPanelSettings::Last(_)));
 
         // Ensure all configured keys exist in map
         for kp in &self.config.keys {
@@ -487,8 +494,10 @@ impl AppState {
             key_caches: &mut self.key_caches,
             graph_runtimes: &self.graph_runtimes,
             last_resolutions: &mut self.last_resolutions,
+            border_cache: &mut self.border_cache,
         };
         render_all(&mut pm_mut, &self.bounds, &mut ctx);
+        self.last_sig = (self.prev, self.max, self.hits, self.avg.to_bits());
 
         if self.hwnd.0.is_null() || !self.is_visible {
             return;
@@ -497,16 +506,15 @@ impl AppState {
         let w = self.pixmap.width() as i32;
         let h = self.pixmap.height() as i32;
 
-        // Convert tiny-skia RGBA premul -> BGRA premul for Win32 (reusing buffer)
+        // Convert tiny-skia RGBA premul -> BGRA premul for Win32 (reusing buffer, swap R/B per u32)
         let src = self.pixmap.data();
         if self.bgra_buf.len() != src.len() {
             self.bgra_buf.resize(src.len(), 0);
         }
         for (dst_px, src_px) in self.bgra_buf.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-            dst_px[0] = src_px[2]; // B
-            dst_px[1] = src_px[1]; // G
-            dst_px[2] = src_px[0]; // R
-            dst_px[3] = src_px[3]; // A
+            let v = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
+            let o = (v & 0xFF00_FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16);
+            dst_px.copy_from_slice(&o.to_le_bytes());
         }
 
         unsafe {
@@ -614,6 +622,7 @@ impl AppState {
 
     fn on_timer_ticks(&mut self, ticks: u32) {
         if !self.suspended {
+            self.mouse_loc = (MOUSE_X.load(Ordering::Relaxed), MOUSE_Y.load(Ordering::Relaxed));
             let now_ms = self.now_ms();
             let rate_ms = self.config.update_rate.ms();
             let limit = (1000 / rate_ms.max(1)) as usize;
@@ -658,8 +667,11 @@ impl AppState {
                 }
             }
 
-            // Throttle rendering to ~60fps when update rate is very high (<16ms)
-            if rate_ms >= 16 || self.last_present.elapsed() >= Duration::from_millis(16) {
+            // Only redraw if something visible can have changed, throttled to ~60fps
+            // for very high update rates.
+            let sig = (self.prev, self.max, self.hits, self.avg.to_bits());
+            let changed = self.has_dynamic_panels || sig != self.last_sig;
+            if changed && (rate_ms >= 16 || self.last_present.elapsed() >= Duration::from_millis(16)) {
                 self.render_and_present();
             }
         }
@@ -935,6 +947,9 @@ fn main() {
         key_caches: Vec::new(),
         graph_runtimes: Vec::new(),
         last_resolutions: Vec::new(),
+        border_cache: BorderCache::new(),
+        last_sig: (0, 0, 0, 0),
+        has_dynamic_panels: true,
         auto_save_slot: Arc::new(Mutex::new(None)),
         timer_cancel: None,
         tick_pending: Arc::new(AtomicBool::new(false)),
@@ -1112,6 +1127,10 @@ unsafe extern "system" fn main_wnd_proc(
                     st.render_and_present();
                 }
             });
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+            refresh_screens();
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

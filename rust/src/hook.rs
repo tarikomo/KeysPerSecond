@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,6 +22,12 @@ pub const WM_APP_DIALOG_KEY: u32 = WM_APP + 7;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Latest cursor position, written by the mouse hook and read by the update loop.
+/// Stored atomically instead of posting a window message per mouse move, which
+/// would flood the UI thread's queue with high polling-rate mice.
+pub static MOUSE_X: AtomicI32 = AtomicI32::new(0);
+pub static MOUSE_Y: AtomicI32 = AtomicI32::new(0);
 
 pub fn set_target_hwnd(hwnd: isize) {
     TARGET_HWND.store(hwnd, Ordering::SeqCst);
@@ -111,12 +117,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     let _ = PostMessageW(hwnd, WM_APP_BTN_RELEASE, WPARAM(btn), LPARAM(0));
                 }
                 WM_MOUSEMOVE => {
-                    let _ = PostMessageW(
-                        hwnd,
-                        WM_APP_MOUSE_MOVE,
-                        WPARAM(ms.pt.x as isize as usize),
-                        LPARAM(ms.pt.y as isize),
-                    );
+                    MOUSE_X.store(ms.pt.x, Ordering::Relaxed);
+                    MOUSE_Y.store(ms.pt.y, Ordering::Relaxed);
                 }
                 _ => {}
             }

@@ -1,7 +1,8 @@
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap,
     PixmapMut, PixmapPaint, Rect, Stroke, Transform,
@@ -9,7 +10,7 @@ use tiny_skia::{
 
 use crate::color_manager::ColorResources;
 use crate::config::{
-    get_screens, Configuration, CursorGraphSettings, LineGraphSettings, RenderingMode,
+    get_screens, Configuration, CursorGraphSettings, LineGraphSettings, RenderingMode, ScreenInfo,
     SpecialPanelSettings, ThemeColor,
 };
 use crate::key::Key;
@@ -18,9 +19,41 @@ use crate::layout::PanelBounds;
 pub const IMAGE_SIZE: i32 = 4;
 pub const INSIDE_OFFSET: i32 = 3;
 
+/// Font with a rasterized glyph cache so glyphs are only rasterized once per size.
+pub struct CachedFont {
+    font: Font,
+    glyphs: RefCell<HashMap<(char, u32), (Metrics, Vec<u8>)>>,
+}
+
+impl CachedFont {
+    fn new(font: Font) -> Self {
+        Self {
+            font,
+            glyphs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[inline]
+    fn metrics(&self, ch: char, px: f32) -> Metrics {
+        self.font.metrics(ch, px)
+    }
+
+    #[inline]
+    fn with_glyph<R>(&self, ch: char, px: f32, f: impl FnOnce(&Metrics, &[u8]) -> R) -> R {
+        let mut cache = self.glyphs.borrow_mut();
+        if cache.len() > 8192 {
+            cache.clear();
+        }
+        let entry = cache
+            .entry((ch, px.to_bits()))
+            .or_insert_with(|| self.font.rasterize(ch, px));
+        f(&entry.0, &entry.1)
+    }
+}
+
 pub struct FontPack {
-    pub regular: Font,
-    pub bold: Font,
+    pub regular: CachedFont,
+    pub bold: CachedFont,
 }
 
 impl FontPack {
@@ -39,7 +72,10 @@ impl FontPack {
             .expect("Failed to load regular font");
         let bold = Font::from_bytes(bold_bytes, FontSettings::default())
             .expect("Failed to load bold font");
-        Self { regular, bold }
+        Self {
+            regular: CachedFont::new(regular),
+            bold: CachedFont::new(bold),
+        }
     }
 }
 
@@ -79,85 +115,74 @@ impl RenderCache {
     }
 }
 
-fn measure_ref_height(font: &Font, px: f32) -> i32 {
-    let (metrics, _) = font.rasterize('R', px);
-    metrics.height.max(1) as i32
+#[inline]
+fn measure_ref_height(font: &CachedFont, px: f32) -> i32 {
+    font.metrics('R', px).height.max(1) as i32
 }
 
-fn measure_string_width_raw(font: &Font, text: &str, px: f32) -> i32 {
+#[inline]
+fn measure_string_width_raw(font: &CachedFont, text: &str, px: f32) -> i32 {
     let mut w = 0.0f32;
     for ch in text.chars() {
-        let (m, _) = font.rasterize(ch, px);
-        w += m.advance_width;
+        w += font.metrics(ch, px).advance_width;
     }
     w.ceil() as i32
 }
 
-fn measure_string_width_constrained(font: &Font, text: &str, px: f32) -> i32 {
-    let (ref_m, _) = font.rasterize('R', px);
-    let ref_w = (ref_m.advance_width.ceil() as i32) * (text.chars().count() as i32);
+#[inline]
+fn measure_string_width_constrained(font: &CachedFont, text: &str, px: f32) -> i32 {
+    let ref_w = (font.metrics('R', px).advance_width.ceil() as i32) * (text.chars().count() as i32);
     let actual = measure_string_width_raw(font, text, px);
     ref_w.max(actual)
 }
 
-fn resolve_font_px(
-    font: &Font,
-    text: &str,
-    max_width: i32,
-    max_height: i32,
-    current_px: f32,
-) -> f32 {
-    if current_px > 0.0 {
-        if measure_ref_height(font, current_px) <= max_height
-            && measure_string_width_constrained(font, text, current_px) <= max_width
-        {
-            return current_px;
-        }
-    }
-    let mut size = (max_height as f32 * (96.0 / 72.0)) as i32;
-    while size >= 1 {
-        let px = size as f32;
-        if measure_ref_height(font, px) <= max_height
+fn resolve_font_px(font: &CachedFont, text: &str, max_width: i32, max_height: i32, current_px: f32) -> f32 {
+    let fits = |px: f32| {
+        measure_ref_height(font, px) <= max_height
             && measure_string_width_constrained(font, text, px) <= max_width
-        {
-            return px;
-        }
-        size -= 1;
+    };
+    if current_px > 0.0 && fits(current_px) {
+        return current_px;
     }
-    1.0
+    // Same search as Java (largest size downward), done with a binary search on the
+    // monotonic fit predicate instead of a linear scan.
+    let start = (max_height as f32 * (96.0 / 72.0)) as i32;
+    if start < 1 {
+        return 1.0;
+    }
+    if fits(start as f32) {
+        return start as f32;
+    }
+    let (mut lo, mut hi) = (1i32, start); // fits(lo) assumed, !fits(hi)
+    if !fits(1.0) {
+        return 1.0;
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if fits(mid as f32) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo as f32
 }
 
-fn mode_constraints(
-    mode: RenderingMode,
-    panel_w: i32,
-    panel_h: i32,
-    border_offset: i32,
-) -> ((i32, i32), (i32, i32)) {
+fn mode_constraints(mode: RenderingMode, panel_w: i32, panel_h: i32, border_offset: i32) -> ((i32, i32), (i32, i32)) {
     let iw = panel_w - (border_offset + INSIDE_OFFSET) * 2;
     let ih = panel_h - (border_offset + INSIDE_OFFSET) * 2;
     match mode {
-        RenderingMode::HorizontalTn | RenderingMode::HorizontalNt => {
-            ((iw / 2, (ih * 5) / 8), (iw / 2, ih / 2))
+        RenderingMode::HorizontalTn | RenderingMode::HorizontalNt => ((iw / 2, (ih * 5) / 8), (iw / 2, ih / 2)),
+        RenderingMode::Diagonal1 | RenderingMode::Diagonal2 | RenderingMode::Diagonal3 | RenderingMode::Diagonal4 => {
+            ((iw - 2, ih / 2 - 2), (iw - 2, ih / 2 - 2))
         }
-        RenderingMode::Diagonal1
-        | RenderingMode::Diagonal2
-        | RenderingMode::Diagonal3
-        | RenderingMode::Diagonal4 => ((iw - 2, ih / 2 - 2), (iw - 2, ih / 2 - 2)),
         RenderingMode::Vertical => ((iw, (ih * 11) / 32), (iw, (ih * 9) / 32)),
         RenderingMode::TextOnly => ((iw - 4, ih - 4), (0, 0)),
         RenderingMode::ValueOnly => ((0, 0), (iw - 4, ih - 4)),
     }
 }
 
-fn title_draw_pos(
-    mode: RenderingMode,
-    font: &Font,
-    px: f32,
-    title: &str,
-    panel_w: i32,
-    panel_h: i32,
-    border_offset: i32,
-) -> (i32, i32) {
+fn title_draw_pos(mode: RenderingMode, font: &CachedFont, px: f32, title: &str, panel_w: i32, panel_h: i32, border_offset: i32) -> (i32, i32) {
     let iw = panel_w - (border_offset + INSIDE_OFFSET) * 2;
     let ih = panel_h - (border_offset + INSIDE_OFFSET) * 2;
     let sw = measure_string_width_raw(font, title, px);
@@ -170,27 +195,13 @@ fn title_draw_pos(
         RenderingMode::Diagonal2 => (base + 1, base + ih - 1),
         RenderingMode::Diagonal3 => (base + 1, base + 1 + sh),
         RenderingMode::Diagonal4 => (base + iw - 1 - sw, base + ih - 1),
-        RenderingMode::Vertical => (
-            base + ((iw - sw) as f64 / 2.0).round() as i32,
-            base + (ih * 3) / 8 + 1,
-        ),
-        RenderingMode::TextOnly => (
-            base + ((iw - sw) as f64 / 2.0).round() as i32,
-            base + (ih + sh) / 2,
-        ),
+        RenderingMode::Vertical => (base + ((iw - sw) as f64 / 2.0).round() as i32, base + (ih * 3) / 8 + 1),
+        RenderingMode::TextOnly => (base + ((iw - sw) as f64 / 2.0).round() as i32, base + (ih + sh) / 2),
         RenderingMode::ValueOnly => (0, 0),
     }
 }
 
-fn value_draw_pos(
-    mode: RenderingMode,
-    font: &Font,
-    px: f32,
-    value: &str,
-    panel_w: i32,
-    panel_h: i32,
-    border_offset: i32,
-) -> (i32, i32) {
+fn value_draw_pos(mode: RenderingMode, font: &CachedFont, px: f32, value: &str, panel_w: i32, panel_h: i32, border_offset: i32) -> (i32, i32) {
     let iw = panel_w - (border_offset + INSIDE_OFFSET) * 2;
     let ih = panel_h - (border_offset + INSIDE_OFFSET) * 2;
     let sw = measure_string_width_raw(font, value, px);
@@ -203,78 +214,80 @@ fn value_draw_pos(
         RenderingMode::Diagonal2 => (base + iw - 1 - sw, base + 1 + sh),
         RenderingMode::Diagonal3 => (base + iw - 1 - sw, base + ih - 1),
         RenderingMode::Diagonal4 => (base + 1, base + 1 + sh),
-        RenderingMode::Vertical => (
-            base + ((iw - sw) as f64 / 2.0).round() as i32,
-            base + (ih * 7) / 8 + 1,
-        ),
+        RenderingMode::Vertical => (base + ((iw - sw) as f64 / 2.0).round() as i32, base + (ih * 7) / 8 + 1),
         RenderingMode::TextOnly => (0, 0),
-        RenderingMode::ValueOnly => (
-            base + ((iw - sw) as f64 / 2.0).round() as i32,
-            base + (ih + sh) / 2,
-        ),
+        RenderingMode::ValueOnly => (base + ((iw - sw) as f64 / 2.0).round() as i32, base + (ih + sh) / 2),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text(
     pm: &mut PixmapMut<'_>,
-    font: &Font,
+    font: &CachedFont,
     px: f32,
     text: &str,
     baseline_x: i32,
     baseline_y: i32,
-    color: [u8; 4], // RGBA
-    clip_rect: Option<(i32, i32, i32, i32)>,
+    color: [u8; 4],
+    clip_rect: (i32, i32, i32, i32),
 ) {
     let pm_w = pm.width() as i32;
     let pm_h = pm.height() as i32;
-    let (cx0, cy0, cx1, cy1) = clip_rect.unwrap_or((0, 0, pm_w, pm_h));
+    let (cx0, cy0, cx1, cy1) = clip_rect;
+    let cx0 = cx0.max(0);
+    let cy0 = cy0.max(0);
+    let cx1 = cx1.min(pm_w);
+    let cy1 = cy1.min(pm_h);
     let pixels = pm.pixels_mut();
+    let ca = color[3] as u32;
+    let cr = color[0] as u32;
+    let cg = color[1] as u32;
+    let cb = color[2] as u32;
 
     let mut cursor_x = baseline_x as f32;
     for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, px);
-        if metrics.width > 0 && metrics.height > 0 {
-            let gx = cursor_x.round() as i32 + metrics.xmin;
-            let gy = baseline_y - metrics.height as i32 - metrics.ymin;
-            for row in 0..metrics.height as i32 {
-                let dy = gy + row;
-                if dy < cy0 || dy >= cy1 || dy < 0 || dy >= pm_h {
-                    continue;
-                }
-                for col in 0..metrics.width as i32 {
-                    let dx = gx + col;
-                    if dx < cx0 || dx >= cx1 || dx < 0 || dx >= pm_w {
-                        continue;
+        let adv = font.with_glyph(ch, px, |metrics, bitmap| {
+            let mw = metrics.width as i32;
+            let mh = metrics.height as i32;
+            if mw > 0 && mh > 0 {
+                let gx = cursor_x.round() as i32 + metrics.xmin;
+                let gy = baseline_y - mh - metrics.ymin;
+                let row_start = (cy0 - gy).max(0);
+                let row_end = (cy1 - gy).min(mh);
+                let col_start = (cx0 - gx).max(0);
+                let col_end = (cx1 - gx).min(mw);
+                for row in row_start..row_end {
+                    let dy = gy + row;
+                    let src_row = (row as usize) * metrics.width;
+                    let dst_row = (dy as usize) * (pm_w as usize);
+                    for col in col_start..col_end {
+                        let cov = bitmap[src_row + col as usize] as u32;
+                        if cov == 0 {
+                            continue;
+                        }
+                        // integer premultiplied SRC_OVER
+                        let sa = (cov * ca + 127) / 255;
+                        let inv = 255 - sa;
+                        let idx = dst_row + (gx + col) as usize;
+                        let dst = pixels[idx];
+                        let r = ((cr * sa + dst.red() as u32 * inv + 127) / 255).min(255) as u8;
+                        let g = ((cg * sa + dst.green() as u32 * inv + 127) / 255).min(255) as u8;
+                        let b = ((cb * sa + dst.blue() as u32 * inv + 127) / 255).min(255) as u8;
+                        let a = ((sa * 255 + dst.alpha() as u32 * inv + 127) / 255).min(255) as u8;
+                        let a2 = a.max(r).max(g).max(b);
+                        if let Some(p) = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a2) {
+                            pixels[idx] = p;
+                        }
                     }
-                    let cov = bitmap[(row as usize) * metrics.width + (col as usize)];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let src_a = (cov as f32 / 255.0) * (color[3] as f32 / 255.0);
-                    let idx = (dy as usize) * (pm_w as usize) + (dx as usize);
-                    let dst = pixels[idx];
-                    let inv_a = 1.0 - src_a;
-                    let r = (color[0] as f32 * src_a + dst.red() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
-                    let g = (color[1] as f32 * src_a + dst.green() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
-                    let b = (color[2] as f32 * src_a + dst.blue() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
-                    let a = (src_a * 255.0 + dst.alpha() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
-                    pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(dst);
                 }
             }
-        }
-        cursor_x += metrics.advance_width;
+            metrics.advance_width
+        });
+        cursor_x += adv;
     }
 }
 
-fn fill_rect_blend(
-    pm: &mut PixmapMut<'_>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    color: [u8; 4],
-    blend: BlendMode,
-) {
+fn fill_rect_blend(pm: &mut PixmapMut<'_>, x: i32, y: i32, w: i32, h: i32, color: [u8; 4], blend: BlendMode) {
     if w <= 0 || h <= 0 {
         return;
     }
@@ -287,22 +300,14 @@ fn fill_rect_blend(
     }
 }
 
-fn draw_scaled_image(
-    pm: &mut PixmapMut<'_>,
-    src: &Pixmap,
-    dx: i32,
-    dy: i32,
-    dw: i32,
-    dh: i32,
-    alpha: f32,
-) {
+fn draw_scaled_image(pm: &mut PixmapMut<'_>, src: &Pixmap, dx: i32, dy: i32, dw: i32, dh: i32) {
     if dw <= 0 || dh <= 0 {
         return;
     }
     let sx = dw as f32 / src.width() as f32;
     let sy = dh as f32 / src.height() as f32;
     let paint = PixmapPaint {
-        opacity: alpha,
+        opacity: 1.0,
         blend_mode: BlendMode::SourceOver,
         quality: FilterQuality::Nearest,
     };
@@ -310,9 +315,35 @@ fn draw_scaled_image(
     pm.draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
 }
 
+/// Builds (once per panel size) an overlay pixmap containing the 8 border segments.
+fn build_border_overlay(res: &ColorResources, bw: i32, bh: i32, border_offset: i32) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(bw.max(1) as u32, bh.max(1) as u32)?;
+    {
+        let mut m = pm.as_mut();
+        let x0 = border_offset;
+        let y0 = border_offset;
+        let x1 = bw - border_offset;
+        let y1 = bh - border_offset;
+        let s = IMAGE_SIZE;
+        draw_scaled_image(&mut m, &res.graph_upper_left, x0, y0, s, s);
+        draw_scaled_image(&mut m, &res.graph_lower_left, x0, y1 - s, s, s);
+        draw_scaled_image(&mut m, &res.graph_upper_right, x1 - s, y0, s, s);
+        draw_scaled_image(&mut m, &res.graph_lower_right, x1 - s, y1 - s, s, s);
+        draw_scaled_image(&mut m, &res.graph_side_left, x0, y0 + s, s, (y1 - y0) - 2 * s);
+        draw_scaled_image(&mut m, &res.graph_upper_middle, x0 + s, y0, (x1 - x0) - 2 * s, s);
+        draw_scaled_image(&mut m, &res.graph_lower_middle, x0 + s, y1 - s, (x1 - x0) - 2 * s, s);
+        draw_scaled_image(&mut m, &res.graph_side_right, x1 - s, y0 + s, s, (y1 - y0) - 2 * s);
+    }
+    Some(pm)
+}
+
+pub type BorderCache = HashMap<(i32, i32, i32), Pixmap>;
+
+#[allow(clippy::too_many_arguments)]
 fn draw_panel_border(
     pm: &mut PixmapMut<'_>,
     res: &ColorResources,
+    cache: &mut BorderCache,
     bx: i32,
     by: i32,
     bw: i32,
@@ -320,21 +351,25 @@ fn draw_panel_border(
     border_offset: i32,
     fg_alpha: f32,
 ) {
-    let x0 = bx + border_offset;
-    let y0 = by + border_offset;
-    let x1 = bx + bw - border_offset;
-    let y1 = by + bh - border_offset;
-    let s = IMAGE_SIZE;
-
-    draw_scaled_image(pm, &res.graph_upper_left, x0, y0, s, s, fg_alpha);
-    draw_scaled_image(pm, &res.graph_lower_left, x0, y1 - s, s, s, fg_alpha);
-    draw_scaled_image(pm, &res.graph_upper_right, x1 - s, y0, s, s, fg_alpha);
-    draw_scaled_image(pm, &res.graph_lower_right, x1 - s, y1 - s, s, s, fg_alpha);
-
-    draw_scaled_image(pm, &res.graph_side_left, x0, y0 + s, s, (y1 - y0) - 2 * s, fg_alpha);
-    draw_scaled_image(pm, &res.graph_upper_middle, x0 + s, y0, (x1 - x0) - 2 * s, s, fg_alpha);
-    draw_scaled_image(pm, &res.graph_lower_middle, x0 + s, y1 - s, (x1 - x0) - 2 * s, s, fg_alpha);
-    draw_scaled_image(pm, &res.graph_side_right, x1 - s, y0 + s, s, (y1 - y0) - 2 * s, fg_alpha);
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    let key = (bw, bh, border_offset);
+    if !cache.contains_key(&key) {
+        if let Some(overlay) = build_border_overlay(res, bw, bh, border_offset) {
+            cache.insert(key, overlay);
+        } else {
+            return;
+        }
+    }
+    if let Some(overlay) = cache.get(&key) {
+        let paint = PixmapPaint {
+            opacity: fg_alpha,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Nearest,
+        };
+        pm.draw_pixmap(bx, by, overlay.as_ref(), &paint, Transform::identity(), None);
+    }
 }
 
 pub struct LineGraphRuntime {
@@ -344,10 +379,7 @@ pub struct LineGraphRuntime {
 
 impl Default for LineGraphRuntime {
     fn default() -> Self {
-        Self {
-            values: VecDeque::new(),
-            maxval: 1,
-        }
+        Self { values: VecDeque::new(), maxval: 1 }
     }
 }
 
@@ -394,11 +426,7 @@ impl CursorGraphRuntime {
                 && mouse_y >= screen.y
                 && mouse_y < screen.y + screen.height
             {
-                self.path.push_front(CursorTimePoint {
-                    x: mouse_x,
-                    y: mouse_y,
-                    time_ms,
-                });
+                self.path.push_front(CursorTimePoint { x: mouse_x, y: mouse_y, time_ms });
             }
         }
         while let Some(back) = self.path.back() {
@@ -411,7 +439,7 @@ impl CursorGraphRuntime {
     }
 }
 
-fn find_screen(display_id: &str) -> Option<crate::config::ScreenInfo> {
+fn find_screen(display_id: &str) -> Option<ScreenInfo> {
     let screens = get_screens();
     if let Some(s) = screens.iter().find(|s| s.id == display_id) {
         return Some(s.clone());
@@ -443,18 +471,15 @@ pub struct RenderContext<'a> {
     pub prev: i32,
     pub last_hit_time_ms: Option<i64>,
     pub now_ms: i64,
-    pub keys: &'a std::collections::HashMap<i32, Key>,
+    pub keys: &'a HashMap<i32, Key>,
     pub panel_caches: &'a mut Vec<RenderCache>,
     pub key_caches: &'a mut Vec<RenderCache>,
     pub graph_runtimes: &'a [GraphRuntime],
     pub last_resolutions: &'a mut Vec<i32>,
+    pub border_cache: &'a mut BorderCache,
 }
 
-pub fn render_all(
-    pm: &mut PixmapMut<'_>,
-    bounds: &[PanelBounds],
-    ctx: &mut RenderContext<'_>,
-) {
+pub fn render_all(pm: &mut PixmapMut<'_>, bounds: &[PanelBounds], ctx: &mut RenderContext<'_>) {
     let w = pm.width() as i32;
     let h = pm.height() as i32;
     let theme = &ctx.config.theme;
@@ -464,14 +489,7 @@ pub fn render_all(
     let border_offset = ctx.config.layout.border_offset;
 
     // 1. GridPanel background
-    let bg_alpha = if !ctx.config.windowed && bg.alpha != 1.0 {
-        bg.alpha_byte()
-    } else if !ctx.config.windowed {
-        255
-    } else {
-        255
-    };
-    fill_rect_blend(pm, 0, 0, w, h, [bg.r, bg.g, bg.b, bg_alpha], BlendMode::Source);
+    fill_rect_blend(pm, 0, 0, w, h, [bg.r, bg.g, bg.b, bg.alpha_byte()], BlendMode::Source);
 
     if ctx.show_grid {
         let cell = ctx.config.layout.cell_size.max(4);
@@ -488,24 +506,24 @@ pub fn render_all(
         }
     }
 
-    // Order in Layout: panels, visible keys, graphs
     let mut b_idx = 0;
 
-    // Ensure caches match
     if ctx.panel_caches.len() != ctx.config.panels.len() {
         ctx.panel_caches.resize_with(ctx.config.panels.len(), RenderCache::default);
     }
     if ctx.last_resolutions.len() != ctx.config.panels.len() {
         ctx.last_resolutions.resize(ctx.config.panels.len(), 0);
     }
-    let visible_keys: Vec<_> = ctx.config.keys.iter().filter(|k| k.visible).collect();
-    if ctx.key_caches.len() != visible_keys.len() {
-        ctx.key_caches.resize_with(visible_keys.len(), RenderCache::default);
+    let visible_count = ctx.config.keys.iter().filter(|k| k.visible).count();
+    if ctx.key_caches.len() != visible_count {
+        ctx.key_caches.resize_with(visible_count, RenderCache::default);
     }
 
     // 2. Special panels
     for (i, panel) in ctx.config.panels.iter().enumerate() {
-        if b_idx >= bounds.len() { break; }
+        if b_idx >= bounds.len() {
+            break;
+        }
         let b = bounds[b_idx];
         b_idx += 1;
 
@@ -532,6 +550,7 @@ pub fn render_all(
             fg,
             fg_alpha_byte,
             ctx.colors,
+            ctx.border_cache,
             ctx.fonts,
             &panel.base().name,
             &val_str,
@@ -542,16 +561,15 @@ pub fn render_all(
     }
 
     // 3. Key panels
-    for (i, kp) in visible_keys.iter().enumerate() {
-        if b_idx >= bounds.len() { break; }
+    let mut ki = 0usize;
+    for kp in ctx.config.keys.iter().filter(|k| k.visible) {
+        if b_idx >= bounds.len() {
+            break;
+        }
         let b = bounds[b_idx];
         b_idx += 1;
 
-        let (count, down) = ctx
-            .keys
-            .get(&kp.keycode)
-            .map(|k| (k.count, k.down))
-            .unwrap_or((0, false));
+        let (count, down) = ctx.keys.get(&kp.keycode).map(|k| (k.count, k.down)).unwrap_or((0, false));
         let val_str = count.to_string();
 
         render_data_panel(
@@ -562,34 +580,29 @@ pub fn render_all(
             fg,
             fg_alpha_byte,
             ctx.colors,
+            ctx.border_cache,
             ctx.fonts,
             &kp.base.name,
             &val_str,
             kp.mode,
             down,
-            &mut ctx.key_caches[i],
+            &mut ctx.key_caches[ki],
         );
+        ki += 1;
     }
 
     // 4. Graph panels
     for (i, gcfg) in ctx.config.graphs.iter().enumerate() {
-        if b_idx >= bounds.len() { break; }
+        if b_idx >= bounds.len() {
+            break;
+        }
         let b = bounds[b_idx];
         b_idx += 1;
         if b.width <= 0 || b.height <= 0 {
             continue;
         }
 
-        // Panel background
-        fill_rect_blend(
-            pm,
-            b.x,
-            b.y,
-            b.width,
-            b.height,
-            [bg.r, bg.g, bg.b, bg.alpha_byte()],
-            BlendMode::Source,
-        );
+        fill_rect_blend(pm, b.x, b.y, b.width, b.height, [bg.r, bg.g, bg.b, bg.alpha_byte()], BlendMode::Source);
 
         if let Some(rt) = ctx.graph_runtimes.get(i) {
             match (gcfg, rt) {
@@ -603,7 +616,7 @@ pub fn render_all(
             }
         }
 
-        draw_panel_border(pm, ctx.colors, b.x, b.y, b.width, b.height, border_offset, fg.alpha);
+        draw_panel_border(pm, ctx.colors, ctx.border_cache, b.x, b.y, b.width, b.height, border_offset, fg.alpha);
     }
 }
 
@@ -616,6 +629,7 @@ fn render_data_panel(
     fg: ThemeColor,
     fg_alpha_byte: u8,
     colors: &ColorResources,
+    border_cache: &mut BorderCache,
     fonts: &FontPack,
     title: &str,
     value: &str,
@@ -627,16 +641,7 @@ fn render_data_panel(
         return;
     }
 
-    // Background
-    fill_rect_blend(
-        pm,
-        b.x,
-        b.y,
-        b.width,
-        b.height,
-        [bg.r, bg.g, bg.b, bg.alpha_byte()],
-        BlendMode::Source,
-    );
+    fill_rect_blend(pm, b.x, b.y, b.width, b.height, [bg.r, bg.g, bg.b, bg.alpha_byte()], BlendMode::Source);
 
     let text_color = if active {
         let ac = colors.active_color;
@@ -659,7 +664,7 @@ fn render_data_panel(
     }
 
     let ((tw, th), (vw, vh)) = mode_constraints(mode, b.width, b.height, border_offset);
-    let clip = Some((b.x, b.y, b.x + b.width, b.y + b.height));
+    let clip = (b.x, b.y, b.x + b.width, b.y + b.height);
 
     if mode.shows_text() {
         let tlen = title.chars().count() as isize;
@@ -668,16 +673,7 @@ fn render_data_panel(
             cache.title_font_px = resolve_font_px(&fonts.bold, title, tw, th, cache.title_font_px);
             cache.title_pos = title_draw_pos(mode, &fonts.bold, cache.title_font_px, title, b.width, b.height, border_offset);
         }
-        draw_text(
-            pm,
-            &fonts.bold,
-            cache.title_font_px,
-            title,
-            b.x + cache.title_pos.0,
-            b.y + cache.title_pos.1,
-            text_color,
-            clip,
-        );
+        draw_text(pm, &fonts.bold, cache.title_font_px, title, b.x + cache.title_pos.0, b.y + cache.title_pos.1, text_color, clip);
     }
 
     if mode.shows_value() {
@@ -687,19 +683,10 @@ fn render_data_panel(
             cache.value_font_px = resolve_font_px(&fonts.regular, value, vw, vh, cache.value_font_px);
             cache.value_pos = value_draw_pos(mode, &fonts.regular, cache.value_font_px, value, b.width, b.height, border_offset);
         }
-        draw_text(
-            pm,
-            &fonts.regular,
-            cache.value_font_px,
-            value,
-            b.x + cache.value_pos.0,
-            b.y + cache.value_pos.1,
-            text_color,
-            clip,
-        );
+        draw_text(pm, &fonts.regular, cache.value_font_px, value, b.x + cache.value_pos.0, b.y + cache.value_pos.1, text_color, clip);
     }
 
-    draw_panel_border(pm, colors, b.x, b.y, b.width, b.height, border_offset, fg.alpha);
+    draw_panel_border(pm, colors, border_cache, b.x, b.y, b.width, b.height, border_offset, fg.alpha);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,14 +725,15 @@ fn render_line_graph(
     if frames > 0 && inside_w > 0.0 && inside_h > 0.0 {
         let segment = inside_w / frames as f64;
         let mut px = ox as f64;
-        let mut pb = PathBuilder::new();
+        let mut pb = PathBuilder::with_capacity(rt.values.len() + 3, rt.values.len() + 3);
         pb.move_to(ox as f32, oy as f32);
         for &val in &rt.values {
             let py = oy as f64 - ((inside_h * val as f64) / rt.maxval as f64);
-            pb.line_to(px as f32, py as f32);
+            // Java's Polygon uses int coordinates
+            pb.line_to((px as i32) as f32, (py as i32) as f32);
             px -= segment;
         }
-        let end_x = (ox as f64).min(px + segment) as f32;
+        let end_x = (ox as f64).min(px + segment) as i32 as f32;
         pb.line_to(end_x, oy as f32);
         pb.close();
 
@@ -760,12 +748,7 @@ fn render_line_graph(
             let mut stroke_paint = Paint::default();
             stroke_paint.set_color(Color::from_rgba8(fg.r, fg.g, fg.b, fg.alpha_byte()));
             stroke_paint.anti_alias = true;
-            let stroke = Stroke {
-                width: 2.0,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
+            let stroke = Stroke { width: 2.0, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
             pm.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
         }
     }
@@ -788,7 +771,7 @@ fn render_cursor_graph(
     let right = b.x + b.width - INSIDE_OFFSET - border_offset - 1;
     let top = b.y + INSIDE_OFFSET + border_offset;
     let bottom = b.y + b.height - INSIDE_OFFSET - border_offset;
-    if right <= left || bottom <= top {
+    if right <= left || bottom <= top || rt.path.is_empty() {
         return;
     }
 
@@ -800,34 +783,23 @@ fn render_cursor_graph(
         (fy, ((right - left) as f64 - screen.width as f64 * fy) / 2.0, 0.0)
     };
 
+    // Points are only recorded while inside the display, so after the aspect-fit
+    // transform they always lie inside the canvas; no clip mask is needed.
+    let tx = |x: i32| -> f32 { (left as f64 + off_x + (x - screen.x) as f64 * f) as f32 };
+    let ty = |y: i32| -> f32 { (top as f64 + off_y + (y - screen.y) as f64 * f) as f32 };
     let mut iter = rt.path.iter();
     if let Some(first) = iter.next() {
-        let mut pb = PathBuilder::new();
-        let tx = |x: i32| -> f32 { (left as f64 + off_x + (x - screen.x) as f64 * f) as f32 };
-        let ty = |y: i32| -> f32 { (top as f64 + off_y + (y - screen.y) as f64 * f) as f32 };
+        let mut pb = PathBuilder::with_capacity(rt.path.len(), rt.path.len());
         pb.move_to(tx(first.x), ty(first.y));
         for pt in iter {
             pb.line_to(tx(pt.x), ty(pt.y));
         }
         if let Some(path) = pb.finish() {
-            let mut mask = tiny_skia::Mask::new(pm.width(), pm.height()).unwrap();
-            if let Some(crect) = Rect::from_xywh(
-                left as f32,
-                top as f32,
-                (right - left + 1) as f32,
-                (bottom - top + 1) as f32,
-            ) {
-                let mut mpb = PathBuilder::new();
-                mpb.push_rect(crect);
-                if let Some(mp) = mpb.finish() {
-                    mask.fill_path(&mp, FillRule::Winding, false, Transform::identity());
-                }
-            }
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(fg.r, fg.g, fg.b, fg.alpha_byte()));
             paint.anti_alias = true;
             let stroke = Stroke { width: 1.0, ..Stroke::default() };
-            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), Some(&mask));
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
 }
@@ -838,12 +810,7 @@ pub fn format_last_time(last_hit_ms: Option<i64>, now_ms: i64, units: i32, show_
         None => return ("-".to_string(), -1),
     };
     let mut diff = (now_ms - last).max(0);
-    let magnitudes: [(i64, i64, &str); 4] = [
-        (24, 60 * 60 * 1000, "h"),
-        (60, 60 * 1000, "m"),
-        (60, 1000, "s"),
-        (1000, 0, "ms"),
-    ];
+    let magnitudes: [(i64, i64, &str); 4] = [(24, 60 * 60 * 1000, "h"), (60, 60 * 1000, "m"), (60, 1000, "s"), (1000, 0, "ms")];
 
     for i in 0..magnitudes.len() {
         if diff >= magnitudes[i].1 || (i == 2 && !show_millis) {

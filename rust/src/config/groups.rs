@@ -695,7 +695,25 @@ pub struct ScreenInfo {
     pub height: i32,
 }
 
+static SCREEN_CACHE: std::sync::Mutex<Vec<ScreenInfo>> = std::sync::Mutex::new(Vec::new());
+
+/// Returns the cached monitor list (enumerated once, refreshed via `refresh_screens`).
 pub fn get_screens() -> Vec<ScreenInfo> {
+    let mut guard = SCREEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_empty() {
+        *guard = enumerate_screens();
+    }
+    guard.clone()
+}
+
+/// Re-enumerates monitors (call on display configuration changes).
+pub fn refresh_screens() {
+    let fresh = enumerate_screens();
+    let mut guard = SCREEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = fresh;
+}
+
+fn enumerate_screens() -> Vec<ScreenInfo> {
     use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
 
